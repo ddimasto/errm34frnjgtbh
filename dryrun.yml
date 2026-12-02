@@ -1,0 +1,178 @@
+name: dryrun-session
+
+# Один ручной запуск = полная сессия.
+# Лимит GitHub Actions в 6 часов действует на JOB, а не на workflow run,
+# поэтому сессия собрана из двух последовательных job по ~5.6 ч.
+# Состояние между ними передаётся артефактом внутри ОДНОГО run (--resume).
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_hours:
+        description: "Длительность одного чанка (часов). Не ставьте >= 6."
+        default: "5.6"
+      target_hours:
+        description: "Суммарная длительность сессии (часов)."
+        default: "11.2"
+
+# Не дать второму запуску стартовать поверх первого (иначе два набора
+# котировок будут писаться в одни и те же файлы состояния).
+concurrency:
+  group: dryrun-session
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  # ── 0. Проверка доступности API ДО того, как сожжём 11 часов ──────────
+  # GitHub-hosted раннеры находятся в США, а Polymarket гео-блокирует US.
+  # Если этот job падает -- площадка не подходит, см. README_DEPLOY_RU.md.
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Probe CLOB + Gamma from this runner's IP
+        run: |
+          python3 - <<'PY'
+          import json, sys, urllib.request
+          UA = {"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
+
+          def get(url):
+              req = urllib.request.Request(url, headers=UA)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return r.status, r.read(300)
+
+          def post(url, payload):
+              req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                           headers=UA, method="POST")
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return r.status, r.read(300)
+
+          checks = [
+              ("gamma /markets", lambda: get("https://gamma-api.polymarket.com/markets?limit=1")),
+              ("clob /rewards/markets/multi", lambda: get(
+                  "https://clob.polymarket.com/rewards/markets/multi?tag_slug=weather&limit=2")),
+              ("clob /books (POST)", lambda: post("https://clob.polymarket.com/books",
+                  [{"token_id": "0"}])),
+          ]
+          failed = False
+          for name, fn in checks:
+              try:
+                  st, body = fn()
+                  print(f"OK   {name} -> HTTP {st} {body[:90]!r}")
+              except Exception as exc:
+                  failed = True
+                  print(f"FAIL {name} -> {type(exc).__name__}: {exc}")
+          if failed:
+              print("\n::error::Polymarket API недоступен с IP этого раннера "
+                    "(вероятно гео-блок US). Сессия не запускается.")
+              sys.exit(1)
+          print("\nPreflight passed: API доступен, можно запускать сессию.")
+          PY
+
+  # ── 1. Первый чанк, оба варианта стратегии параллельно ─────────────────
+  chunk-a:
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false          # падение одного варианта не убивает второй
+      matrix:
+        variant: [stock, patchb]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run chunk A (${{ matrix.variant }})
+        env:
+          CHUNK_H: ${{ inputs.chunk_hours }}
+          TARGET_H: ${{ inputs.target_hours }}
+          OUT: runs/dryrun_${{ matrix.variant }}
+          # stock  = штатный poly-maker: присоединяемся к тачу, цену не улучшаем
+          # patchb = PATCH B: стоим в delta=1 cent от середины (целевой режим)
+          EXTRA_ARGS: ${{ matrix.variant == 'patchb' && '--price-improve' || '' }}
+        run: |
+          mkdir -p runs
+          chmod +x run.sh
+          ./run.sh
+
+      - name: Upload state + logs (for chunk B and for you)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dryrun-${{ matrix.variant }}-chunkA
+          path: runs/
+          retention-days: 90
+          if-no-files-found: error
+
+  # ── 2. Второй чанк: возобновление из артефакта ─────────────────────────
+  chunk-b:
+    needs: chunk-a
+    # Без этого провал ОДНОГО варианта в chunk-a отменил бы chunk-b для обоих
+    # (needs по умолчанию требует успеха всех ног матрицы) -- потеряли бы
+    # валидный результат второго варианта.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [stock, patchb]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore chunk A state
+        uses: actions/download-artifact@v4
+        with:
+          name: dryrun-${{ matrix.variant }}-chunkA
+          path: restored
+        continue-on-error: true
+
+      - name: Run chunk B (${{ matrix.variant }}) --resume
+        env:
+          CHUNK_H: ${{ inputs.chunk_hours }}
+          TARGET_H: ${{ inputs.target_hours }}
+          OUT: runs/dryrun_${{ matrix.variant }}
+          EXTRA_ARGS: ${{ matrix.variant == 'patchb' && '--price-improve' || '' }}
+        run: |
+          mkdir -p runs
+          if [ -f "restored/runs/${OUT#runs/}.state.json" ]; then
+            cp -a restored/runs/. runs/
+            echo "--- restored chunk A files ---"; ls -la runs/
+          else
+            echo "::warning::Артефакт chunk A для варианта '${{ matrix.variant }}' не найден."
+            echo "::warning::Chunk B стартует как НОВАЯ сессия -- непрерывность инвентаря потеряна."
+          fi
+          chmod +x run.sh
+          ./run.sh
+
+      - name: Upload final logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dryrun-${{ matrix.variant }}-FINAL
+          path: runs/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Print final report into the job log
+        if: always()
+        run: |
+          for f in runs/*.report.md; do
+            echo "=============== $f ==============="
+            cat "$f"
+          done
+          echo "=============== SUMMARY JSON ==============="
+          for f in runs/*.summary.json; do echo "--- $f ---"; cat "$f"; done
