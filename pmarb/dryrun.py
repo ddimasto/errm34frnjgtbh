@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import statistics
 import datetime
 import json
 import os
@@ -99,7 +100,8 @@ class Market:
                  "end_dt", "yes_bid", "no_bid", "yes_ask", "no_ask", "inv_y", "inv_n",
                  "cost_y", "cost_n", "fills", "samples", "state", "settled_at",
                  "settle_price", "min_ask_y", "min_ask_n", "max_bid_y", "max_bid_n",
-                 "queue_behind_y", "queue_behind_n", "last_reprice_mid", "event", "settle_cd")
+                 "queue_behind_y", "queue_behind_n", "last_reprice_mid", "event", "settle_cd",
+                 "capital_blocked")
 
     def __init__(self, meta, row):
         self.meta = row
@@ -138,6 +140,7 @@ class Market:
         self.queue_behind_y = self.queue_behind_n = 0.0
         self.last_reprice_mid = None
         self.settle_cd = 0.0
+        self.capital_blocked = False
 
     def hours_to_end(self):
         if not self.end_dt:
@@ -252,6 +255,7 @@ class DryRun:
         chosen, used, spendable = rivals.pick(rows, self.a.budget, self.a.reserve,
                                              self.a.plan_rivals)
         n_slots = int(spendable / (self.a.max_capital or 1)) or len(chosen)
+        chosen = self._prefer_soonest_resolution(chosen)
         for row in chosen[:n_slots]:
             self._add(row)
         _log(self.log_path, {"event": "session_start", "budget": self.a.budget,
@@ -262,6 +266,27 @@ class DryRun:
                             "price_improve": self.a.price_improve,
                             "allow_merge": self.a.allow_merge,
                             "assumptions": "see pmarb/dryrun.py module docstring"})
+
+    def _prefer_soonest_resolution(self, rows):
+        """Reorder so markets resolving INSIDE the session come first.
+
+        Soft preference, never a hard filter: dropping everything beyond the
+        horizon can leave zero markets. Rationale: the 2026-12-02 run recorded
+        ``settled: []`` in all three windows, so the dominant risk of this
+        strategy -- holding inventory to resolution -- was never exercised.
+        """
+        if not self.a.resolve_within_hours:
+            return rows
+        h = self.a.resolve_within_hours
+        near = [r for r in rows if (r.get("hours_to_end") or 1e9) <= h]
+        far = [r for r in rows if (r.get("hours_to_end") or 1e9) > h]
+        near.sort(key=lambda r: r.get("hours_to_end") or 1e9)
+        far.sort(key=lambda r: r.get("hours_to_end") or 1e9)
+        _log(self.log_path, {"event": "resolution_preference", "within_hours": h,
+                             "near": len(near), "far": len(far),
+                             "near_hours_to_end": [round(r.get("hours_to_end") or -1, 2)
+                                                   for r in near[:8]]})
+        return near + far
 
     def _add(self, row):
         if row["slug"] in self.markets:
@@ -281,6 +306,7 @@ class DryRun:
         rows = rivals.survey(self.a.tag, self.a.max_days, self.a.max_capital, self.a.delta,
                              self.a.top * 2, self.a.halt_hours, self.a.plan_rivals,
                              self.a.pool, max(self.a.min_quotable_hours, 4.0))
+        rows = self._prefer_soonest_resolution(rows)
         added = []
         for r in rows:
             if free < self.a.max_capital:
@@ -446,7 +472,14 @@ class DryRun:
             self._maybe_exit(m, mid, tick, by, bn)
         elif quotable:
             self._maybe_quote(m, mid, tick, d, by, bn)
-            m.state = "quoting"
+            # Состояние должно описывать факт, а не намерение: награда начисляется
+            # только при ОБЕих ногах нужного размера.
+            if m.yes_bid and m.no_bid:
+                m.state = "quoting"
+            elif m.yes_bid or m.no_bid:
+                m.state = "one_leg"          # пара разорвана исполнением -> доля 0
+            else:
+                m.state = ("capital_blocked" if m.capital_blocked else "no_quote")
         else:
             if m.yes_bid or m.no_bid:
                 _log(self.log_path, {"event": "unquotable_cancel", "slug": m.slug,
@@ -507,7 +540,15 @@ class DryRun:
                      abs((1 - mid) - m.no_bid[0]) * 100.0), sh_delta
 
     def _maybe_quote(self, m, mid, tick, d, by, bn):
-        """Post or reprice the two-sided BUY quote. Mirrors quoting.py semantics."""
+        """Post or reprice the two-sided BUY quote, ONE LEG AT A TIME.
+
+        Restoring a broken pair must cost one leg, not the whole pair. The
+        earlier version always required ``target_y*size + target_n*size``, so
+        once a fill removed a leg the market usually could not afford to come
+        back and sat one-legged -- earning zero rewards, because Q_min needs
+        BOTH sides -- for 52-69% of the time it was labelled "quoting"
+        (measured in the 2026-12-02 GitHub Actions run).
+        """
         target_y = mid - d
         target_n = (1 - mid) - d
         if not self.a.price_improve:
@@ -524,35 +565,73 @@ class DryRun:
         target_y = round(max(tick, round(target_y / tick) * tick), 4)
         target_n = round(max(tick, round(target_n / tick) * tick), 4)
 
-        need_reprice = False
-        if m.yes_bid is None or m.no_bid is None:
-            need_reprice = True
-        else:
-            drift = max(abs(m.yes_bid[0] - target_y), abs(m.no_bid[0] - target_n))
-            need_reprice = drift >= self.a.reprice_ticks * tick
-
-        if not need_reprice:
-            return
         size = m.min_size
-        cost = target_y * size + target_n * size
-        if cost > self.available + (self.locked if (m.yes_bid and m.no_bid) else 0.0) + 1e-9:
-            _log(self.log_path, {"event": "capital_short", "slug": m.slug,
-                                 "need": round(cost, 2), "available": round(self.available, 2)})
+        drift = self.a.reprice_ticks * tick
+        # A MISSING leg always needs reposting (no drift test): that is what makes
+        # pair repair immediate instead of waiting for the price to move 3 ticks.
+        need_y = m.yes_bid is None or abs(m.yes_bid[0] - target_y) >= drift
+        need_n = m.no_bid is None or abs(m.no_bid[0] - target_n) >= drift
+        if not (need_y or need_n):
             return
+
         # FIFO: everyone resting at or above our price was there first.
-        q_y = sum(s for p, s in by["bids"] if p >= target_y - 1e-9)
-        q_n = sum(s for p, s in bn["bids"] if p >= target_n - 1e-9)
-        prev = (m.yes_bid[0] if m.yes_bid else None, m.no_bid[0] if m.no_bid else None)
-        m.yes_bid = (target_y, size, time.time())
-        m.no_bid = (target_n, size, time.time())
-        m.min_ask_y = m.min_ask_n = None
-        m.queue_behind_y, m.queue_behind_n = q_y, q_n
-        _log(self.log_path, {"event": "quote", "slug": m.slug, "bid_yes": target_y,
-                             "bid_no": target_n, "size": size,
-                             "capital": round(cost, 2),
-                             "prev": prev, "queue_ahead_yes": round(q_y, 1),
-                             "queue_ahead_no": round(q_n, 1),
-                             "price_improve": self.a.price_improve})
+        q_y = sum(sz for px, sz in by["bids"] if px >= target_y - 1e-9)
+        q_n = sum(sz for px, sz in bn["bids"] if px >= target_n - 1e-9)
+
+        def net_cost(legs):
+            """New collateral minus collateral freed by the legs we replace.
+
+            ``available`` already subtracts the currently locked legs, so the
+            affordability test is ``new - released <= available``.
+            """
+            new = (target_y * size if "y" in legs else 0.0) + \
+                  (target_n * size if "n" in legs else 0.0)
+            rel = (m.yes_bid[0] * m.yes_bid[1] if ("y" in legs and m.yes_bid) else 0.0) + \
+                  (m.no_bid[0] * m.no_bid[1] if ("n" in legs and m.no_bid) else 0.0)
+            return new - rel
+
+        # Try the fullest plan first, then fall back to a single leg. Restoring a
+        # missing leg outranks repricing a stale one: only a complete pair scores.
+        plans = []
+        if need_y and need_n:
+            plans.append(("yn", ("y", "n")))
+        if need_y:
+            plans.append(("y", ("y",)))
+        if need_n:
+            plans.append(("n", ("n",)))
+
+        for legs_name, legs in plans:
+            cost = net_cost(legs)
+            if cost > self.available + 1e-9:
+                continue
+            prev = (m.yes_bid[0] if m.yes_bid else None,
+                    m.no_bid[0] if m.no_bid else None)
+            if "y" in legs:
+                m.yes_bid = (target_y, size, time.time())
+                m.min_ask_y = None
+                m.queue_behind_y = q_y
+            if "n" in legs:
+                m.no_bid = (target_n, size, time.time())
+                m.min_ask_n = None
+                m.queue_behind_n = q_n
+            m.capital_blocked = False
+            _log(self.log_path, {"event": "quote", "slug": m.slug, "legs": legs_name,
+                                 "bid_yes": m.yes_bid[0] if m.yes_bid else None,
+                                 "bid_no": m.no_bid[0] if m.no_bid else None,
+                                 "size": size, "net_capital": round(cost, 2),
+                                 "prev": prev,
+                                 "queue_ahead_yes": round(q_y, 1),
+                                 "queue_ahead_no": round(q_n, 1),
+                                 "pair_complete": bool(m.yes_bid and m.no_bid),
+                                 "price_improve": self.a.price_improve})
+            return
+
+        m.capital_blocked = True
+        _log(self.log_path, {"event": "capital_short", "slug": m.slug,
+                             "need": round(net_cost(plans[0][1]), 2),
+                             "available": round(self.available, 2),
+                             "one_leg": bool(m.yes_bid) != bool(m.no_bid),
+                             "pair_was_broken": not (m.yes_bid and m.no_bid)})
 
     def _maybe_exit(self, m, mid, tick, by, bn):
         """Post maker SELL exits for inventory (never cross down through the bid)."""
@@ -627,19 +706,57 @@ class DryRun:
         fills = [f for m in self.markets.values() for f in m.fills]
         mos = [f["markout_5m"] for f in fills if f["markout_5m"] is not None]
         mos.sort()
-        med = mos[len(mos) // 2] if mos else None
+        # True median. The previous mos[len(mos)//2] took the UPPER of the two
+        # middle values for an even count, which is anti-conservative for the
+        # RUNBOOK stop gate ("median markout worse than -0.5c"): on
+        # [-4, -0.6, -0.5, 0] it reported -0.5 (gate passes) instead of the real
+        # median -0.55 (gate should trip). Safety thresholds must not flatter.
+        med = statistics.median(mos) if mos else None
+
+        # Bracket the markout by queue position. A fill credited while more
+        # shares sat ahead of us than our own size is model optimism, not a
+        # trade we would have received. Reporting both bounds keeps the
+        # adverse-selection verdict honest (2026-12-02 run: stock had a median
+        # queue of 52 sh against a 20 sh order, patchb had 1 sh).
+        def _front(f):
+            qa, sz = f.get("queue_ahead"), f.get("size")
+            return qa is not None and sz is not None and qa <= sz
+        front = [f for f in fills if _front(f)]
+        mos_f = sorted(f["markout_5m"] for f in front if f.get("markout_5m") is not None)
+
+        # Quoting coverage: fraction of samples with a qualifying two-sided quote.
+        # This -- not the "quoting" state label -- is what earns rewards.
+        n_samp = n_live = 0
+        buckets = {}
+        for m in self.markets.values():
+            for sm in m.samples:
+                n_samp += 1
+                live = (sm["share"] or 0.0) > 0
+                n_live += 1 if live else 0
+                k = round(sm["ts"] / max(1.0, self.a.tick))
+                b = buckets.setdefault(k, [0, 0])
+                b[0] += 1 if live else 0
+                b[1] += 1 if sm.get("state") == "quoting" else 0
+        avg_live = sum(b[0] for b in buckets.values()) / len(buckets) if buckets else 0.0
+        avg_state = sum(b[1] for b in buckets.values()) / len(buckets) if buckets else 0.0
         reward = 0.0
         for m in self.markets.values():
             q = [s["share"] for s in m.samples if s["share"] is not None]
             if q:
                 covered = len(q) * self.a.tick / 86400.0
                 reward += m.pool * (sum(q) / len(q)) * covered
-        reward_b = 0.0   # counterfactual: what PATCH B (rest at mid-delta) would earn
+        # Counterfactual: what PATCH B (rest at mid-delta) would have earned over
+        # the SAME time coverage. Only samples where we actually had a qualifying
+        # two-sided quote count -- averaging share_delta over every sample (as an
+        # earlier version did) implicitly assumes we quote 24/7 with unlimited
+        # capital and inflates the number 6-24x. That bug was caught by the
+        # 2026-12-02 GitHub Actions run.
+        reward_b = 0.0
+        dt = self.a.tick / 86400.0
         for m in self.markets.values():
-            q = [s.get("share_delta") or 0.0 for s in m.samples]
-            if q:
-                covered = len(q) * self.a.tick / 86400.0
-                reward_b += m.pool * (sum(q) / len(q)) * covered
+            for sm in m.samples:
+                if (sm["share"] or 0.0) > 0:
+                    reward_b += m.pool * (sm.get("share_delta") or 0.0) * dt
         inv_val = 0.0
         for m in self.markets.values():
             px = m.settle_price if m.settle_price is not None else (m.samples[-1]["mid"] if m.samples else 0.5)
@@ -659,7 +776,7 @@ class DryRun:
             "equity": round(equity, 2),
             "pnl_vs_budget": round(equity - self.a.budget, 2),
             "est_reward_usdc_e": round(reward, 4),
-            "est_reward_if_patch_b": round(reward_b, 4),
+            "est_reward_patch_b_same_coverage": round(reward_b, 4),
             "fills": len(fills),
             "fills_buy": sum(1 for f in fills if f["side"] == "buy"),
             "fills_sell": sum(1 for f in fills if f["side"] == "sell"),
@@ -668,9 +785,20 @@ class DryRun:
             "markout_median_c": med,
             "markout_mean_c": round(sum(mos) / len(mos), 3) if mos else None,
             "markout_min_c": mos[0] if mos else None,
+            "fills_front_of_queue": len(front),
+            "fills_behind_queue": len(fills) - len(front),
+            "markout_median_c_front_only": statistics.median(mos_f) if mos_f else None,
+            "markout_mean_c_front_only": round(sum(mos_f) / len(mos_f), 3) if mos_f else None,
+            "quoting_coverage_pct": round(100.0 * n_live / n_samp, 2) if n_samp else 0.0,
+            "avg_markets_earning": round(avg_live, 2),
+            "avg_markets_state_quoting": round(avg_state, 2),
             "matched_pairs_unmerged": pairs,
             "forgone_merge_usd": round(pairs * 1.0, 2) if not self.a.allow_merge else 0.0,
+            "trapped_merge_pct_of_budget": round(100.0 * pairs / self.a.budget, 2)
+                                          if not self.a.allow_merge else 0.0,
+            "net_result_usd": round((equity - self.a.budget) + reward, 4),
             "settled": [m.slug for m in self.markets.values() if m.state == "settled"],
+            "settled_count": sum(1 for m in self.markets.values() if m.state == "settled"),
         }
 
     def write_summary(self):
@@ -680,8 +808,11 @@ class DryRun:
             json.dump(s, fh, indent=1)
         # Append-only trajectory: survives a hard kill, unlike the files above.
         keys = ("elapsed_h", "ticks", "markets_tracked", "cash", "locked_in_quotes",
-                "inventory_mark_value", "equity", "pnl_vs_budget", "est_reward_usdc_e",
-                "est_reward_if_patch_b", "fills", "fills_buy", "fills_sell",
+                "inventory_mark_value", "equity", "pnl_vs_budget", "net_result_usd",
+                "quoting_coverage_pct", "avg_markets_earning", "settled_count",
+                "fills_front_of_queue", "markout_median_c_front_only",
+                "est_reward_usdc_e",
+                "est_reward_patch_b_same_coverage", "fills", "fills_buy", "fills_sell",
                 "markouts_observed", "markout_median_c", "touch_no_fill_skips",
                 "matched_pairs_unmerged", "forgone_merge_usd")
         _log(self.prog_path, {k: s.get(k) for k in keys} | {"as_of": s["as_of"],
@@ -692,8 +823,11 @@ class DryRun:
                   f"mkts={s['markets_tracked']} cash={s['cash']:.2f} "
                   f"locked={s['locked_in_quotes']:.2f} equity={s['equity']:.2f} "
                   f"fills={s['fills']} rew=${s['est_reward_usdc_e']:.4f} "
-                  f"(patchB ${s['est_reward_if_patch_b']:.4f}) "
+                  f"(patchB ${s['est_reward_patch_b_same_coverage']:.4f}) "
                   f"mo_med={s['markout_median_c']} skips={s['touch_no_fill_skips']} "
+                  f"cov={s['quoting_coverage_pct']:.0f}% earn={s['avg_markets_earning']:.1f}"
+                  f"/{s['avg_markets_state_quoting']:.1f} "
+                  f"net=${s['net_result_usd']:.2f} settled={s['settled_count']} "
                   f"err={sum(self.errors.values())}", flush=True)
         try:
             self.checkpoint()
@@ -711,6 +845,50 @@ class DryRun:
             if k in ("as_of",):
                 continue
             L.append(f"| `{k}` | {v} |")
+        # ── автовердикт по числовым порогам RUNBOOK_RU.md §9 ──
+        L += ["", "## Вердикт по порогам RUNBOOK", ""]
+        V = []
+        fills, med = s["fills"], s["markout_median_c"]
+        if fills < 30:
+            V.append(("⚪", f"markout-гейт **не оценивается**: {fills} исполнений при пороге ≥30. "
+                           "Любой вывод о неблагоприятном отборе из этого прогона недействителен."))
+        elif med is not None and med < -0.5:
+            V.append(("🔴", f"СТОП: медиана markout {med:+.2f}¢ хуже порога −0.5¢ при {fills} исполнениях."))
+        else:
+            V.append(("🟢", f"markout-гейт пройден: медиана {med:+.2f}¢ при {fills} исполнениях."))
+        if s["fills_front_of_queue"]:
+            V.append(("ℹ️", f"Скобка по очереди: {s['fills_front_of_queue']} исполнений в фронте "
+                            f"(медиана {s['markout_median_c_front_only']:+.2f}¢), "
+                            f"{s['fills_behind_queue']} — за очередью больше нашего размера, "
+                            "модель засчитала их оптимистично."))
+        cov = s["quoting_coverage_pct"]
+        if cov < 60:
+            V.append(("🔴", f"Покрытие котировкой **{cov:.0f}%** (<60%): капитал или конфигурация "
+                            "не дают стоять в рынке. Награды пропорциональны покрытию — "
+                            f"фактически работают {s['avg_markets_earning']:.1f} рынка из "
+                            f"{s['avg_markets_state_quoting']:.1f} заявленных."))
+        else:
+            V.append(("🟢", f"Покрытие котировкой {cov:.0f}%."))
+        if s["settled_count"] == 0:
+            V.append(("🔴", "Ни один рынок не разрешился (`settled_count = 0`): риск удержания "
+                            "инвентаря до экспирации **не измерен**. Это главный риск стратегии. "
+                            "Нужен `--resolve-within-hours` и более длинное окно."))
+        else:
+            V.append(("🟢", f"Расчётов рынка: {s['settled_count']}."))
+        tr = s["trapped_merge_pct_of_budget"]
+        if tr > 15:
+            V.append(("🔴", f"Замерзло в несхлопнутых парах {tr:.0f}% бюджета: poly-maker не делает "
+                            "merge для `signature_type=3`."))
+        elif tr > 0:
+            V.append(("🟡", f"Замерзло в несхлопнутых парах {tr:.0f}% бюджета (${s['forgone_merge_usd']:.2f})."))
+        net = s["net_result_usd"]
+        V.append((("🟢" if net > 0 else "🔴"),
+                  f"Итог (награды + торговый P&L): **${net:+.2f}** за {s['elapsed_h']:.2f} ч на "
+                  f"${self.a.budget:.0f}. Торговый P&L "
+                  f"{'нереализованный' if s['settled_count'] == 0 else 'частично реализован'}."))
+        for icon, txt in V:
+            L.append(f"- {icon} {txt}")
+
         L += ["", "## Параметры запуска", "",
               f"- budget `${self.a.budget}`, reserve `{self.a.reserve}` → spendable "
               f"`${self.a.budget * (1 - self.a.reserve):.2f}`",
@@ -799,6 +977,11 @@ def main():
                     help="apply PATCH B semantics (bid up to fair value instead of joining the touch)")
     ap.add_argument("--allow-merge", action="store_true",
                     help="let matched YES+NO pairs collapse to $1 (poly-maker CANNOT do this for sig_type=3)")
+    ap.add_argument("--resolve-within-hours", type=float, default=None,
+                    help="prefer markets resolving within this many hours so the "
+                         "session actually exercises settlement (the 2026-12-02 run "
+                         "recorded zero settlements, leaving inventory-to-expiry "
+                         "risk unmeasured). Soft preference: never drops markets.")
     ap.add_argument("--out", default="dryrun")
     ap.add_argument("--state", default=None,
                     help="checkpoint path (default: {out}.state.json)")
