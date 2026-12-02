@@ -38,6 +38,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # Дешёвая проверка до 11 часов сети: математика наград и все правки,
+      # сделанные после разбора прогона 2026-12-02.
+      - name: Unit tests (arbitrage math + dry-run fixes)
+        run: |
+          python3 -m pmarb.selftest
+          python3 -m pmarb.test_dryrun_fixes
       - name: Probe CLOB + Gamma from this runner's IP
         run: |
           python3 - <<'PY'
@@ -133,12 +139,30 @@ jobs:
         with:
           python-version: "3.12"
 
+      # ВАЖНО: upload-artifact кладёт в архив содержимое ОТНОСИТЕЛЬНО
+      # наименьшего общего предка пути (path: runs/ -> файлы БЕЗ префикса runs/).
+      # Поэтому скачиваем сразу в runs/, а не в restored/ + cp: иначе state-файл
+      # оказывается не там, где ищет проверка, и сессия молча стартует заново.
       - name: Restore chunk A state
         uses: actions/download-artifact@v4
         with:
           name: dryrun-${{ matrix.variant }}-chunkA
-          path: restored
+          path: runs
         continue-on-error: true
+
+      - name: Verify chunk A state is present before resuming
+        run: |
+          mkdir -p runs
+          STATE="runs/dryrun_${{ matrix.variant }}.state.json"
+          echo "--- что реально лежит в runs/ ---"; ls -la runs/ || true
+          if [ -f "$STATE" ]; then
+            echo "OK: state-файл найден -> $STATE"
+            python3 -c "import json,sys; d=json.load(open('$STATE')); print('  ticks:',d['ticks'],' cash:',round(d['cash'],2),' markets:',len(d['markets']),' as_of:',d['as_of'])"
+          else
+            echo "::error::state-файл НЕ найден по пути $STATE"
+            echo "::error::Chunk B пойдёт как НОВАЯ сессия: непрерывность инвентаря потеряна."
+            exit 1
+          fi
 
       - name: Run chunk B (${{ matrix.variant }}) --resume
         env:
@@ -147,16 +171,25 @@ jobs:
           OUT: runs/dryrun_${{ matrix.variant }}
           EXTRA_ARGS: ${{ matrix.variant == 'patchb' && '--price-improve' || '' }}
         run: |
-          mkdir -p runs
-          if [ -f "restored/runs/${OUT#runs/}.state.json" ]; then
-            cp -a restored/runs/. runs/
-            echo "--- restored chunk A files ---"; ls -la runs/
-          else
-            echo "::warning::Артефакт chunk A для варианта '${{ matrix.variant }}' не найден."
-            echo "::warning::Chunk B стартует как НОВАЯ сессия -- непрерывность инвентаря потеряна."
-          fi
           chmod +x run.sh
           ./run.sh
+
+      # Непрерывность должна быть доказуема из лога, а не угадываться по размеру.
+      - name: Prove session continuity
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob, json
+          for f in sorted(glob.glob("runs/*.summary.json")):
+              d = json.load(open(f))
+              print(f"{f}")
+              print(f"   resumed_from    : {d.get('resumed_from')}")
+              print(f"   elapsed_h       : {d.get('elapsed_h')}   (вся сессия)")
+              print(f"   chunk_elapsed_h : {d.get('chunk_elapsed_h')}   (этот job)")
+              print(f"   ticks           : {d.get('ticks')}")
+              ok = bool(d.get("resumed_from")) and (d.get("elapsed_h") or 0) > (d.get("chunk_elapsed_h") or 0)
+              print(f"   НЕПРЕРЫВНОСТЬ   : {'ПОДТВЕРЖДЕНА' if ok else 'НАРУШЕНА'}")
+          PY
 
       - name: Upload final logs
         if: always()
